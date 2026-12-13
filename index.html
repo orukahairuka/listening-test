@@ -59,16 +59,17 @@ function shuffle(arr, r){ const a = arr.slice(); for (let i = a.length - 1; i > 
 // ---- 試行の組み立て ----
 function buildTrials(pid){
   const r = mulberry(hash(pid + ":" + S.seed));
-  const main = S.items.filter(i => i.role === "main"), prac = S.items.filter(i => i.role === "practice");
+  // 基準は通常版（N）。本番は8種類の効果音 × 3通り（通常版 対 A・B・C）
+  const main = S.items.filter(i => i.role === "main" && i.use !== false), prac = S.items.filter(i => i.role === "practice");
   const abx = (key, pair, ref, other) => { const refLeft = r() < 0.5; const xIsLeft = r() < 0.5;
     const left = refLeft ? ref : other, right = refLeft ? other : ref;
     return { task:"abx", key, pair, a: left, b: right, x: xIsLeft ? left : right, correct: xIsLeft ? "A" : "B",
              leftIs: refLeft ? "ref" : "other" }; };
   const pref = (key, pair, imitation, ref, other) => { const refFirst = r() < 0.5;
     return { task:"pref", key, pair, imitation, one: refFirst ? ref : other, two: refFirst ? other : ref, refIs: refFirst ? "1" : "2" }; };
-  const practice = prac.map(i => ({ ...abx(i.key, "practice", i.A, i.B), practice: true }));
+  const practice = prac.map(i => ({ ...abx(i.key, "practice", i.N, i.B), practice: true }));
   let t1 = [];
-  for (const i of main) { t1.push(abx(i.key, "A-B", i.A, i.B)); t1.push(abx(i.key, "A-C", i.A, i.C)); }
+  for (const i of main) for (const c of ["A", "B", "C"]) t1.push(abx(i.key, "N-" + c, i.N, i[c]));
   for (const c of S.catches.slice(0, N_CATCH)) t1.push(abx(c.key, "catch", c.p, c.q));
   t1 = shuffle(t1, r);
   let t2 = [];
@@ -150,7 +151,7 @@ function showStart(){
   } }, "はじめる");
   screen.replaceChildren(
     el("h1", {}, "音の聞き比べ"),
-    el("p", {}, "口真似の声から効果音（主に爆発音）を合成する研究のための聞き比べです。所要時間は10分ほどです。"),
+    el("p", {}, "口真似の声から効果音（主に爆発音）を合成する研究のための聞き比べです。所要時間は8分ほどです。"),
     el("ul", {},
       el("li", {}, "必ずヘッドホンかイヤホンを使い、静かな場所で受けてください。"),
       el("li", {}, "パソコンかスマートフォンのブラウザで受けられます。"),
