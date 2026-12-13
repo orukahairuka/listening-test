@@ -1,0 +1,289 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>音の聞き比べ</title>
+<style>
+  :root { --ink:#1f2328; --muted:#5b636e; --line:#d8dde3; --bg:#f6f7f9; --card:#fff; --accent:#2a63c7; --accent-ink:#fff; --ok:#1d7a46; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font-family: system-ui, -apple-system, "Hiragino Sans", "Yu Gothic", sans-serif; line-height:1.7; }
+  main { max-width: 640px; margin: 0 auto; padding: 32px 20px 64px; }
+  h1 { font-size: 1.4rem; margin: 0 0 12px; }
+  h2 { font-size: 1.15rem; margin: 0 0 8px; }
+  p { margin: 0 0 12px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:24px; }
+  .muted { color:var(--muted); font-size:.92rem; }
+  .progress { height:6px; background:var(--line); border-radius:3px; overflow:hidden; margin: 0 0 20px; }
+  .progress > div { height:100%; background:var(--accent); width:0; transition: width .2s; }
+  .row { display:flex; gap:12px; flex-wrap:wrap; margin: 16px 0; }
+  button { font: inherit; border-radius:10px; border:1px solid var(--line); background:#fff; color:var(--ink); padding: 12px 18px; cursor:pointer; min-width: 96px; }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:disabled { opacity:.45; cursor:default; }
+  button.primary { background:var(--accent); color:var(--accent-ink); border-color:var(--accent); }
+  button.play { flex:1; min-width: 120px; padding: 18px 12px; font-weight:600; }
+  button.play.playing { background:#e8f0fd; border-color: var(--accent); }
+  button.play.heard::after { content:" ✓"; color: var(--ok); }
+  button.answer { flex:1; padding: 16px 12px; }
+  input[type=text], input[type=password] { font: inherit; padding: 10px 12px; border:1px solid var(--line); border-radius:8px; width: 160px; }
+  ul { padding-left: 1.2em; margin: 0 0 12px; }
+  textarea { width:100%; height: 160px; font: 12px/1.4 ui-monospace, Menlo, monospace; border:1px solid var(--line); border-radius:8px; padding:8px; }
+  .label { font-size:.85rem; color:var(--muted); margin-bottom: 4px; }
+  .feedback { min-height: 1.7em; font-weight:600; }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<main>
+  <div class="progress" id="progress" hidden><div id="bar"></div></div>
+  <div class="card" id="screen"></div>
+  <p class="muted" style="margin-top:16px">途中でページを閉じても、同じ番号を入れれば続きから再開できます。</p>
+</main>
+<script src="crypto.js"></script>
+<script src="stimuli.js"></script>
+<script>
+"use strict";
+const S = window.STIMULI;
+const CRYPTO = window.CRYPTO || null;   // 配布用（deploy/）では crypto.js に暗号化の設定が入る
+const USE_TASK2 = false;   // 聞き比べ2（口真似に近いのはどちらか）を使うときは true
+const N_CATCH = 2;
+const SHOW_FEEDBACK = true;   // 本番でも各問の後に正誤を表示する（卒論の方法に書く）
+const screen = document.getElementById("screen");
+const bar = document.getElementById("bar"), progress = document.getElementById("progress");
+
+// ---- 乱数（番号から決まる） ----
+function hash(str){ let h = 2166136261 >>> 0; for (const c of str) { h ^= c.codePointAt(0); h = Math.imul(h, 16777619) >>> 0; } return h; }
+function mulberry(a){ return function(){ a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+function shuffle(arr, r){ const a = arr.slice(); for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(r() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
+
+// ---- 試行の組み立て ----
+function buildTrials(pid){
+  const r = mulberry(hash(pid + ":" + S.seed));
+  const main = S.items.filter(i => i.role === "main"), prac = S.items.filter(i => i.role === "practice");
+  const abx = (key, pair, ref, other) => { const refLeft = r() < 0.5; const xIsLeft = r() < 0.5;
+    const left = refLeft ? ref : other, right = refLeft ? other : ref;
+    return { task:"abx", key, pair, a: left, b: right, x: xIsLeft ? left : right, correct: xIsLeft ? "A" : "B",
+             leftIs: refLeft ? "ref" : "other" }; };
+  const pref = (key, pair, imitation, ref, other) => { const refFirst = r() < 0.5;
+    return { task:"pref", key, pair, imitation, one: refFirst ? ref : other, two: refFirst ? other : ref, refIs: refFirst ? "1" : "2" }; };
+  const practice = prac.map(i => ({ ...abx(i.key, "practice", i.A, i.B), practice: true }));
+  let t1 = [];
+  for (const i of main) { t1.push(abx(i.key, "A-B", i.A, i.B)); t1.push(abx(i.key, "A-C", i.A, i.C)); }
+  for (const c of S.catches.slice(0, N_CATCH)) t1.push(abx(c.key, "catch", c.p, c.q));
+  t1 = shuffle(t1, r);
+  let t2 = [];
+  for (const i of main) { t2.push(pref(i.key, "A-B", i.imitation, i.A, i.B)); t2.push(pref(i.key, "A-C", i.imitation, i.A, i.C)); }
+  t2 = USE_TASK2 ? shuffle(t2, r) : [];
+  return { practice, t1, t2 };
+}
+
+// ---- 状態（ブラウザに保存） ----
+let st = null, plan = null;
+const storeKey = pid => "listening-test-20261212:" + pid;
+const LAST_KEY = "listening-test-20261212:last";
+function save(){ localStorage.setItem(storeKey(st.pid), JSON.stringify(st)); }
+
+// ---- 再生 ----
+let current = null, currentBtn = null, playSeq = 0;
+function stopAll(){ playSeq++; if (current) { current.pause(); current.currentTime = 0; } if (currentBtn) currentBtn.classList.remove("playing"); current = null; currentBtn = null; }
+// 音声は暗号化して置いている（CRYPTO があるとき）。パスワードから鍵を作り、再生の前に復号する
+let aesKey = null; const urlCache = new Map();
+const b64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+async function deriveKey(pw){
+  const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(pw), "PBKDF2", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey({ name:"PBKDF2", hash:"SHA-256", salt: b64(CRYPTO.salt), iterations: CRYPTO.iterations },
+                                 base, { name:"AES-GCM", length:256 }, false, ["decrypt"]);
+}
+async function decrypt(key, buf){ const u = new Uint8Array(buf); return crypto.subtle.decrypt({ name:"AES-GCM", iv: u.slice(0, 12) }, key, u.slice(12)); }
+function audioUrl(file){
+  if (!CRYPTO) return Promise.resolve("audio/" + file);
+  if (!urlCache.has(file)) urlCache.set(file, fetch("audio/" + file.replace(/\.wav$/, ".bin"))
+    .then(r => { if (!r.ok) throw new Error(r.status); return r.arrayBuffer(); })
+    .then(buf => decrypt(aesKey, buf)).then(wav => URL.createObjectURL(new Blob([wav], { type:"audio/wav" }))));
+  return urlCache.get(file);
+}
+async function playFile(file, btn, onEnd){
+  stopAll();
+  const my = ++playSeq;
+  let url; try { url = await audioUrl(file); } catch { alert("音声を読み込めませんでした。ページを開き直してください。"); return; }
+  if (my !== playSeq) return;   // 読み込み中に別のボタンが押されたら、こちらは鳴らさない
+  stopAll();
+  const a = new Audio(url); current = a; currentBtn = btn;
+  if (btn) btn.classList.add("playing");
+  a.addEventListener("ended", () => { if (btn) { btn.classList.remove("playing"); btn.classList.add("heard"); } current = null; currentBtn = null; if (onEnd) onEnd(); });
+  a.play().catch(() => { if (btn) btn.classList.remove("playing"); });
+}
+
+function el(tag, attrs = {}, ...kids){ const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) { if (k === "class") e.className = v; else if (k.startsWith("on")) e.addEventListener(k.slice(2), v); else e.setAttribute(k, v); }
+  for (const k of kids) e.append(k); return e; }
+function setProgress(done, total){ progress.hidden = false; bar.style.width = (100 * done / total) + "%"; }
+
+// ---- 画面 ----
+function showStart(){
+  progress.hidden = true;
+  const inp = el("input", { type:"text", placeholder:"例：P01（なくても可）", autocomplete:"off", style:"width:220px" });
+  const last = localStorage.getItem(LAST_KEY);
+  if (last) inp.value = last;
+  const pwInp = el("input", { type:"password", placeholder:"パスワード", autocomplete:"off", style:"width:220px" });
+  const err = el("p", { class:"feedback", style:"color:#b3261e" });
+  const restart = el("button", { onclick: () => {
+    const pid = inp.value.trim().toUpperCase();
+    if (pid && !confirm("番号 " + pid + " の記録を消して、最初からやり直しますか。")) return;
+    if (pid) localStorage.removeItem(storeKey(pid));
+    localStorage.removeItem(LAST_KEY); inp.value = ""; err.textContent = pid ? "記録を消しました。「はじめる」を押すと最初から始まります。" : "";
+    err.style.color = "var(--muted)";
+  } }, "最初からやり直す");
+  const go = el("button", { class:"primary", onclick: async () => {
+    if (CRYPTO) {
+      go.setAttribute("disabled", ""); err.textContent = "";
+      try { const k = await deriveKey(pwInp.value.trim()); await decrypt(k, b64(CRYPTO.check)); aesKey = k; }
+      catch { err.textContent = "パスワードが違います。"; go.removeAttribute("disabled"); return; }
+    }
+    let pid = inp.value.trim().toUpperCase();
+    if (!pid) pid = "R" + Array.from(crypto.getRandomValues(new Uint8Array(4)), b => "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"[b % 32]).join("");
+    if (!/^[A-Z0-9-]{1,12}$/.test(pid)) { inp.focus(); return; }
+    localStorage.setItem(LAST_KEY, pid);
+    const saved = localStorage.getItem(storeKey(pid));
+    st = saved ? JSON.parse(saved) : { pid, stage:"intro", i:0, rows:[], started: new Date().toISOString() };
+    plan = buildTrials(pid); save(); route();
+  } }, "はじめる");
+  screen.replaceChildren(
+    el("h1", {}, "音の聞き比べ"),
+    el("p", {}, "口真似の声から効果音（主に爆発音）を合成する研究のための聞き比べです。所要時間は10分ほどです。"),
+    el("ul", {},
+      el("li", {}, "必ずヘッドホンかイヤホンを使い、静かな場所で受けてください。"),
+      el("li", {}, "パソコンかスマートフォンのブラウザで受けられます。"),
+      el("li", {}, "名前などの個人の情報は記録しません。記録するのは回答と回答にかかった時間だけです。"),
+      el("li", {}, "回答は研究（卒業論文）の集計にだけ使います。途中でやめても構いません。"),
+      el("li", {}, "音声は研究用に提供されたデータから作ったものです。保存、録音、転送はしないでください。このページのURLとパスワードも、ほかの人に教えないでください。")),
+    el("p", {}, "番号を連絡された人は番号を入れてください。番号がなければ空欄のままで構いません（自動で付きます）。" + (CRYPTO ? "パスワードを入れて「はじめる」を押してください。" : "「はじめる」を押してください。")),
+    CRYPTO ? el("div", { class:"label" }, "番号") : "", el("div", { class:"row" }, inp),
+    CRYPTO ? el("div", { class:"label" }, "連絡されたパスワード") : "", CRYPTO ? el("div", { class:"row" }, pwInp) : "",
+    el("div", { class:"row" }, go, restart), err);
+}
+
+function route(){
+  stopAll();
+  ({ intro: showVolume, practice: showTrial, t1intro: showT1Intro, t1: showTrial, t2intro: showT2Intro, t2: showTrial, done: showDone })[st.stage]();
+}
+
+function showVolume(){
+  progress.hidden = true;
+  const btn = el("button", { class:"play", onclick: () => playFile(S.calibration, btn) }, "音を再生");
+  screen.replaceChildren(
+    el("h2", {}, "音量の調整"),
+    el("p", {}, "この音は、この聞き比べで最も大きい音の1つです。何回か再生し、うるさすぎず、はっきり聞こえる音量に合わせてください。"),
+    el("p", {}, "このあとは最後まで音量を変えないでください。"),
+    el("div", { class:"row" }, btn),
+    el("div", { class:"row" }, el("button", { class:"primary", onclick: () => { st.stage = "practice"; st.i = 0; save(); route(); } }, "合わせたので次へ")));
+}
+
+function showT1Intro(){
+  progress.hidden = true;
+  screen.replaceChildren(
+    el("h2", {}, (USE_TASK2 ? "聞き比べ1" : "本番") + "（全" + plan.t1.length + "問）"),
+    el("p", {}, "練習と同じく、Xと同じ音がAとBのどちらかを答えてください。違いがわからないときも、どちらかを選んでください。"),
+    el("p", {}, "それぞれの音は何回再生しても構いません。途中で別の音に切り替えても構いません。"),
+    el("div", { class:"row" }, el("button", { class:"primary", onclick: () => { st.stage = "t1"; st.i = 0; save(); route(); } }, "始める")));
+}
+
+function showT2Intro(){
+  progress.hidden = true;
+  screen.replaceChildren(
+    el("h2", {}, "聞き比べ2（全" + plan.t2.length + "問）"),
+    el("p", {}, "最初に、ある人が効果音を口で真似した声を聞いてください。次に、その声から作った2つの音を聞き、口真似に近いと思うほうを選んでください。"),
+    el("p", {}, "どちらとも言えないときも、どちらかを選んでください。それぞれの音は何回再生しても構いません。"),
+    el("div", { class:"row" }, el("button", { class:"primary", onclick: () => { st.stage = "t2"; st.i = 0; save(); route(); } }, "始める")));
+}
+
+function showTrial(){
+  const list = st.stage === "practice" ? plan.practice : st.stage === "t1" ? plan.t1 : plan.t2;
+  if (st.i >= list.length) { st.stage = st.stage === "practice" ? "t1intro" : (st.stage === "t1" && USE_TASK2) ? "t2intro" : "done"; st.i = 0; save(); return route(); }
+  const t = list[st.i];
+  const totalMain = plan.t1.length + plan.t2.length;
+  if (st.stage === "practice") progress.hidden = true;
+  else setProgress((st.stage === "t1" ? 0 : plan.t1.length) + st.i, totalMain);
+  [t.a, t.b, t.x, t.imitation, t.one, t.two].filter(Boolean).forEach(f => audioUrl(f).catch(() => {}));
+  const shownAt = performance.now();
+  const plays = {};
+  const heard = new Set();
+  const answers = [];
+  const feedback = el("div", { class:"feedback" });
+  const mk = (label, file, id) => { const b = el("button", { class:"play", onclick: () => {
+    plays[id] = (plays[id] || 0) + 1; heard.add(id); b.classList.add("heard"); update();   // 押した時点で聞いた扱い（最後まで待たなくてよい）
+    playFile(file, b);
+  } }, label); return b; };
+  let ids, title, question, choices;
+  if (t.task === "abx") {
+    ids = ["A", "B", "X"];
+    title = st.stage === "practice" ? "練習 " + (st.i + 1) + " / " + list.length : (USE_TASK2 ? "聞き比べ1　" : "本番　") + (st.i + 1) + " / " + list.length;
+    question = "Xと同じ音は、AとBのどちらですか。";
+    choices = [["A", "XはA"], ["B", "XはB"]];
+    screen.replaceChildren(el("h2", {}, title), el("p", {}, question),
+      el("div", { class:"row" }, mk("A", t.a, "A"), mk("B", t.b, "B"), mk("X", t.x, "X")));
+  } else {
+    ids = ["口真似", "1", "2"];
+    title = "聞き比べ2　" + (st.i + 1) + " / " + list.length;
+    question = "口真似に近いのは、1と2のどちらですか。";
+    choices = [["1", "1が近い"], ["2", "2が近い"]];
+    screen.replaceChildren(el("h2", {}, title), el("p", {}, question),
+      el("div", { class:"label" }, "口真似の声"), el("div", { class:"row" }, mk("口真似", t.imitation, "口真似")),
+      el("div", { class:"label" }, "合成した音"), el("div", { class:"row" }, mk("1", t.one, "1"), mk("2", t.two, "2")));
+  }
+  const btns = choices.map(([v, label]) => el("button", { class:"answer", disabled:"", onclick: () => answer(v) }, label));
+  const hint = el("p", { class:"muted" }, "すべての音を1回以上再生すると、答えを選べるようになります。最後まで聞かなくても構いません。同じボタンを押すと、最初から再生し直します。");
+  screen.append(el("div", { class:"row" }, ...btns), feedback, hint);
+  function update(){ if (ids.every(i => heard.has(i))) { btns.forEach(b => b.removeAttribute("disabled")); hint.hidden = true; } }
+  function answer(v){
+    stopAll();
+    const rt = Math.round(performance.now() - shownAt);
+    if (st.stage === "practice") {
+      const okAns = v === t.correct;
+      feedback.textContent = okAns ? "正解です。" : "不正解です。XはA・Bのうち" + t.correct + "と同じ音でした。";
+      feedback.style.color = okAns ? "var(--ok)" : "#b3261e";
+      btns.forEach(b => b.setAttribute("disabled", ""));
+      setTimeout(() => { st.i++; save(); route(); }, 1600);
+      return;
+    }
+    const row = t.task === "abx"
+      ? [st.pid, "abx", st.i + 1, t.key, t.pair, t.leftIs, t.correct, v, v === t.correct ? 1 : 0, rt, plays.A || 0, plays.B || 0, plays.X || 0]
+      : [st.pid, "pref", st.i + 1, t.key, t.pair, t.refIs, "", v, v === t.refIs ? 1 : 0, rt, plays["口真似"] || 0, plays["1"] || 0, plays["2"] || 0];
+    st.rows.push(row); st.i++; save();
+    if (SHOW_FEEDBACK && t.task === "abx") {
+      const okAns = v === t.correct;
+      feedback.textContent = okAns ? "正解です。" : "不正解です。XはA・Bのうち" + t.correct + "と同じ音でした。";
+      feedback.style.color = okAns ? "var(--ok)" : "#b3261e";
+      btns.forEach(b => b.setAttribute("disabled", ""));
+      setTimeout(route, 1200);
+    } else route();
+  }
+}
+
+function resultText(){
+  const head = "pid,task,trial,item,pair,ref_position,correct,answer,score,rt_ms,plays_1,plays_2,plays_3";
+  return ["#listening-test-20261212 " + st.started + " " + new Date().toISOString(), head, ...st.rows.map(r => r.join(","))].join("\n");
+}
+
+function showDone(){
+  setProgress(1, 1);
+  const ta = el("textarea", { readonly:"" }); ta.value = resultText();
+  const msg = el("span", { class:"muted" });
+  const copy = el("button", { class:"primary", onclick: async () => {
+    try { await navigator.clipboard.writeText(ta.value); msg.textContent = "コピーしました。"; }
+    catch { ta.select(); document.execCommand("copy"); msg.textContent = "コピーしました（うまくいかないときは、下の枠の文字をすべて選んでコピーしてください）。"; }
+  } }, "結果をコピー");
+  screen.replaceChildren(
+    el("h2", {}, "おつかれさまでした"),
+    SHOW_FEEDBACK ? el("p", {}, "正解数：" + st.rows.filter(r => r[1] === "abx").reduce((a, r) => a + Number(r[8]), 0) + " / " + st.rows.filter(r => r[1] === "abx").length + " 問") : "",
+    el("p", {}, "「結果をコピー」を押して、コピーした文字をそのままLINEかSlackで送ってください。"),
+    el("p", { class:"muted" }, "あなたの番号：" + st.pid),
+    el("div", { class:"row" }, copy, msg),
+    ta);
+}
+
+showStart();
+</script>
+</body>
+</html>

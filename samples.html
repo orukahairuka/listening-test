@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>合成音の試聴</title>
+<style>
+  :root { --ink:#1f2328; --muted:#5b636e; --line:#d8dde3; --bg:#f6f7f9; --card:#fff; --accent:#2a63c7; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font-family: system-ui, -apple-system, "Hiragino Sans", "Yu Gothic", sans-serif; line-height:1.7; }
+  main { max-width: 920px; margin: 0 auto; padding: 32px 20px 64px; }
+  h1 { font-size: 1.4rem; margin: 0 0 12px; }
+  p { margin: 0 0 12px; }
+  .muted { color:var(--muted); font-size:.92rem; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:20px 24px; margin: 0 0 16px; }
+  table.legend { border-collapse: collapse; margin: 4px 0 12px; font-size:.95rem; }
+  table.legend td { padding: 2px 16px 2px 0; vertical-align: top; }
+  .item h2 { font-size: 1.05rem; margin: 0 0 10px; }
+  .item h2 span { font-weight: normal; color: var(--muted); font-size: .9rem; margin-left: 8px; }
+  .groups { display:flex; gap: 20px; flex-wrap: wrap; }
+  .group { display:flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .group .label { font-size:.8rem; color:var(--muted); width: 100%; }
+  .sep { width:1px; background: var(--line); align-self: stretch; }
+  button { font: inherit; border-radius:10px; border:1px solid var(--line); background:#fff; color:var(--ink); padding: 10px 14px; cursor:pointer; min-width: 92px; }
+  button:hover { border-color: var(--accent); }
+  button.playing { background:#e8f0fd; border-color: var(--accent); }
+  button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
+  input[type=password] { font: inherit; padding: 10px 12px; border:1px solid var(--line); border-radius:8px; width: 240px; }
+  .err { color:#b3261e; min-height: 1.7em; }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+<main>
+  <h1>合成音の試聴</h1>
+  <div id="root"></div>
+</main>
+<script src="crypto.js"></script>
+<script src="samples.js"></script>
+<script>
+"use strict";
+const ITEMS = window.SAMPLES, CRYPTO = window.CRYPTO || null;
+const root = document.getElementById("root");
+function el(tag, attrs = {}, ...kids){ const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) { if (k === "class") e.className = v; else if (k.startsWith("on")) e.addEventListener(k.slice(2), v); else e.setAttribute(k, v); }
+  for (const k of kids) e.append(k); return e; }
+
+// ---- 復号（index.html と同じ方式） ----
+let aesKey = null; const urlCache = new Map();
+const b64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+async function deriveKey(pw){
+  const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(pw), "PBKDF2", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey({ name:"PBKDF2", hash:"SHA-256", salt: b64(CRYPTO.salt), iterations: CRYPTO.iterations },
+                                 base, { name:"AES-GCM", length:256 }, false, ["decrypt"]);
+}
+async function decrypt(key, buf){ const u = new Uint8Array(buf); return crypto.subtle.decrypt({ name:"AES-GCM", iv: u.slice(0, 12) }, key, u.slice(12)); }
+function audioUrl(file){
+  if (!CRYPTO) return Promise.resolve("audio/" + file);
+  if (!urlCache.has(file)) urlCache.set(file, fetch("audio/" + file.replace(/\.wav$/, ".bin"))
+    .then(r => { if (!r.ok) throw new Error(r.status); return r.arrayBuffer(); })
+    .then(buf => decrypt(aesKey, buf)).then(wav => URL.createObjectURL(new Blob([wav], { type:"audio/wav" }))));
+  return urlCache.get(file);
+}
+
+// ---- 再生（押すたびに最初から。別の音を押すと切り替わる） ----
+let current = null, currentBtn = null, seq = 0;
+function stopAll(){ seq++; if (current) { current.pause(); current.currentTime = 0; } if (currentBtn) currentBtn.classList.remove("playing"); current = null; currentBtn = null; }
+async function play(file, btn){
+  stopAll(); const my = ++seq;
+  let url; try { url = await audioUrl(file); } catch { alert("音声を読み込めませんでした。ページを開き直してください。"); return; }
+  if (my !== seq) return;
+  stopAll();
+  const a = new Audio(url); current = a; currentBtn = btn; btn.classList.add("playing");
+  a.addEventListener("ended", () => { btn.classList.remove("playing"); current = null; currentBtn = null; });
+  a.play().catch(() => btn.classList.remove("playing"));
+}
+
+function render(){
+  const legend = el("table", { class:"legend" },
+    ...[["参照音", "口真似のお手本になった元の効果音（評価用データセット）"],
+        ["口真似", "話者が参照音を口で真似した音声（PronounSEへの入力）"],
+        ["通常版", "開発者がPC上のPyTorchで合成した音（本研究とは合成した環境が異なる）"],
+        ["A：FP32", "iPhone版。元のPyTorch版とほぼ同じ波形になる構成"],
+        ["B：FP16", "iPhone版。モデルを16ビット浮動小数点数にした構成"],
+        ["C：INT8", "iPhone版。重みを8ビット整数で保存した構成"]]
+      .map(([k, v]) => el("tr", {}, el("td", {}, el("b", {}, k)), el("td", {}, v))));
+  root.replaceChildren(
+    el("div", { class:"card" },
+      el("p", {}, "同じ口真似から合成した音を、構成ごとに並べています。ボタンを押すと再生し、もう一度押すと最初から再生し直します。合成音は振幅を正規化していません（公開実装と同じ）。"),
+      legend,
+      el("p", { class:"muted" }, "効果音は聴取実験で使う予定の12種類で、短い順に並べています。ヘッドホンでの試聴をおすすめします。"),
+      el("p", { class:"muted" }, "音声は研究用に提供されたデータから作ったものです。保存や転送はしないでください。")),
+    ...ITEMS.map(it => {
+      const b = (label, file) => { const x = el("button", { onclick: () => play(file, x) }, label); return x; };
+      return el("div", { class:"card item" },
+        el("h2", {}, it.title, el("span", {}, it.seconds + "秒・話者 " + it.speaker)),
+        el("div", { class:"groups" },
+          el("div", { class:"group" }, el("div", { class:"label" }, "元の音"), b("参照音", it.ref), b("口真似", it.imitation)),
+          el("div", { class:"sep" }),
+          el("div", { class:"group" }, el("div", { class:"label" }, "合成音"), b("通常版", it.orig), b("A：FP32", it.A), b("B：FP16", it.B), b("C：INT8", it.C))));
+    }));
+}
+
+function showLogin(){
+  const pw = el("input", { type:"password", placeholder:"パスワード", autocomplete:"off" });
+  const err = el("p", { class:"err" });
+  const go = el("button", { class:"primary", onclick: async () => {
+    try { const k = await deriveKey(pw.value.trim()); await decrypt(k, b64(CRYPTO.check)); aesKey = k; render(); }
+    catch { err.textContent = "パスワードが違います。"; }
+  } }, "開く");
+  pw.addEventListener("keydown", e => { if (e.key === "Enter") go.click(); });
+  root.replaceChildren(el("div", { class:"card" }, el("p", {}, "連絡されたパスワードを入れてください。"), el("p", {}, pw, " ", go), err));
+}
+
+CRYPTO ? showLogin() : render();
+</script>
+</body>
+</html>
